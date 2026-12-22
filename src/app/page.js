@@ -10,8 +10,22 @@ function track(event, params = {}) {
 }
 function classNames(...arr) { return arr.filter(Boolean).join(" "); }
 
-/** Lightweight ad slot placeholder. Replace inner div with your ad tags later. */
+const MAX_CHARS = 60000; // the server reads at most this much; don't upload more
+const ADS_ENABLED = process.env.NEXT_PUBLIC_ADS_ENABLED === "1";
+
+// pdf.js is pinned and integrity-checked because it is loaded from a public CDN.
+const PDFJS_VERSION = "3.11.174";
+const PDFJS_SRI = "sha384-/1qUCSGwTur9vjf/z9lmu/eCUYbpOTgSjmpbMQZ1/CtX2v/WcAIKqRv+U1DUCG6e";
+
+const TIPS = [
+  "If the due date is unclear, confirm time zone and late-submission policy with the CO.",
+  "Search the PDF for “shall” and “mandatory” to build a quick compliance checklist.",
+  "Ask for a budget range or NTE ceiling to guide teaming and pricing strategy.",
+];
+
+/** Ad slot. Renders nothing until NEXT_PUBLIC_ADS_ENABLED=1, so visitors never see an empty placeholder. */
 function AdSlot({ id, height = 96, label = "Ad (responsive)" }) {
+  if (!ADS_ENABLED) return null;
   return (
     <div
       id={id}
@@ -25,16 +39,11 @@ function AdSlot({ id, height = 96, label = "Ad (responsive)" }) {
 
 /** Rotating GovCon tip — hydration-safe */
 function TipCard() {
-  const tips = [
-    "If the due date is unclear, confirm time zone and late-submission policy with the CO.",
-    "Search the PDF for “shall” and “mandatory” to build a quick compliance checklist.",
-    "Ask for a budget range or NTE ceiling to guide teaming and pricing strategy.",
-  ];
   const [idx, setIdx] = useState(0);
-  useEffect(() => { setIdx(Math.floor(Math.random() * tips.length)); }, []);
+  useEffect(() => { setIdx(Math.floor(Math.random() * TIPS.length)); }, []);
   return (
     <div className="mt-4 rounded-xl border border-slate-200 bg-amber-50/50 p-3 text-sm text-slate-800">
-      <span className="font-semibold">GovCon Tip:</span> {tips[idx]}
+      <span className="font-semibold">GovCon Tip:</span> {TIPS[idx]}
     </div>
   );
 }
@@ -69,7 +78,7 @@ function WaitlistForm() {
       setMsg("You're on the list! We'll email you when Premium features open.");
       setEmail("");
       track("waitlist_joined");
-    } catch (err) {
+    } catch {
       setState("err"); setMsg("Network error. Please try again.");
     }
   }
@@ -111,22 +120,27 @@ export default function Home() {
   const [errMsg, setErrMsg] = useState("");
   const [result, setResult] = useState(null);
   const [copied, setCopied] = useState(false);
+  const [showHelp, setShowHelp] = useState(false);
+  const [dragOver, setDragOver] = useState(false);
 
   /* ---------- pdf.js (UMD from CDN to avoid SSR/chunk issues) ---------- */
   async function ensurePdfJs() {
     if (typeof window !== "undefined" && window.pdfjsLib) return window.pdfjsLib;
-    const VERSION = "3.11.174";
-    await loadScript(`https://cdn.jsdelivr.net/npm/pdfjs-dist@${VERSION}/build/pdf.min.js`);
+    await loadScript(
+      `https://cdn.jsdelivr.net/npm/pdfjs-dist@${PDFJS_VERSION}/build/pdf.min.js`,
+      PDFJS_SRI
+    );
     const pdfjsLib = window.pdfjsLib;
     if (!pdfjsLib) throw new Error("pdfjsLib failed to load");
     pdfjsLib.GlobalWorkerOptions.workerSrc =
-      `https://cdn.jsdelivr.net/npm/pdfjs-dist@${VERSION}/build/pdf.worker.min.js`;
+      `https://cdn.jsdelivr.net/npm/pdfjs-dist@${PDFJS_VERSION}/build/pdf.worker.min.js`;
     return pdfjsLib;
   }
-  function loadScript(src) {
+  function loadScript(src, integrity) {
     return new Promise((resolve, reject) => {
       const s = document.createElement("script");
       s.src = src; s.async = true;
+      if (integrity) { s.integrity = integrity; s.crossOrigin = "anonymous"; }
       s.onload = () => resolve();
       s.onerror = () => reject(new Error(`Failed to load ${src}`));
       document.head.appendChild(s);
@@ -135,9 +149,11 @@ export default function Home() {
   async function extractTextFromPDF(file) {
     const pdfjsLib = await ensurePdfJs();
     const buf = await file.arrayBuffer();
-    const pdf = await pdfjsLib.getDocument({ data: buf }).promise;
+    // isEvalSupported:false closes CVE-2024-4367 (script execution via a crafted font) in pdf.js 3.x.
+    const pdf = await pdfjsLib.getDocument({ data: buf, isEvalSupported: false }).promise;
     let text = "";
-    for (let i = 1; i <= pdf.numPages; i++) {
+    // Stop reading once we have more than the server will use.
+    for (let i = 1; i <= pdf.numPages && text.length < MAX_CHARS; i++) {
       const page = await pdf.getPage(i);
       const content = await page.getTextContent();
       text += content.items.map((it) => it.str).join(" ") + "\n";
@@ -152,9 +168,18 @@ export default function Home() {
   }
 
   /* ---------- upload handler ---------- */
-  async function handleFileChange(e) {
+  function handleFileChange(e) {
     const f = e.target.files?.[0];
-    if (!f) return;
+    e.target.value = ""; // allow choosing the same file again
+    if (f) processFile(f);
+  }
+  function handleDrop(e) {
+    e.preventDefault();
+    setDragOver(false);
+    const f = e.dataTransfer?.files?.[0];
+    if (f && !loading) processFile(f);
+  }
+  async function processFile(f) {
 
     setErrMsg("");
     setResult(null);
@@ -174,9 +199,17 @@ export default function Home() {
       track("rfp_file_selected", { file_ext: f.name.split(".").pop()?.toLowerCase() });
 
       // 1) Extract text in the browser
-      const text = isPdf ? await extractTextFromPDF(f) : await extractTextFromDOCX(f);
+      const fullText = isPdf ? await extractTextFromPDF(f) : await extractTextFromDOCX(f);
+      if (!fullText.trim()) {
+        setErrMsg(
+          "We couldn’t find any selectable text in this file. It may be a scanned image — try a text-based PDF or the DOCX version."
+        );
+        track("rfp_no_text", { file_ext: f.name.split(".").pop()?.toLowerCase() });
+        return;
+      }
+      const text = fullText.slice(0, MAX_CHARS);
       setParsed(true);
-      track("rfp_parsed", { length: text.length });
+      track("rfp_parsed", { length: fullText.length });
 
       // 2) Ask server for AI summary
       const res = await fetch("/api/summarize", {
@@ -185,8 +218,9 @@ export default function Home() {
         body: JSON.stringify({ text, filename: f.name }),
       });
       if (!res.ok) {
-        const errText = await res.text();
-        throw new Error(`AI summarize failed: ${errText}`);
+        if (res.status === 429) throw new Error("You’ve reached the limit for now. Please try again in a few minutes.");
+        if (res.status === 413) throw new Error("That document is too large to summarize. Try a shorter file.");
+        throw new Error("We couldn’t summarize that file. Please try again.");
       }
       const data = await res.json();
       setResult({
@@ -208,7 +242,8 @@ export default function Home() {
       else track("ai_summary_ready", { sum_chars: (data.summary || "").length });
     } catch (err) {
       console.error(err);
-      setErrMsg(String(err.message || err));
+      const m = String(err?.message || "");
+      setErrMsg(/^(You’ve|That document|We couldn’t)/.test(m) ? m : "We couldn’t read that file. Please try another PDF or DOCX.");
     } finally {
       setLoading(false);
     }
@@ -245,11 +280,13 @@ export default function Home() {
       </header>
 
       {/* Top banner ad */}
-      <div className="px-4 pt-4">
-        <div className="max-w-5xl mx-auto">
-          <AdSlot id="ad-top" height={80} label="Top banner ad (728×90 / responsive)" />
+      {ADS_ENABLED && (
+        <div className="px-4 pt-4">
+          <div className="max-w-5xl mx-auto">
+            <AdSlot id="ad-top" height={80} label="Top banner ad (728×90 / responsive)" />
+          </div>
         </div>
-      </div>
+      )}
 
       {/* Hero */}
       <section className="py-10">
@@ -260,22 +297,32 @@ export default function Home() {
           <p className="text-slate-600 mt-2">
             Upload a PDF or DOCX. Get the essence, the gaps, and your next 3 moves.
           </p>
-          <p className="text-xs text-slate-500 mt-1">Free MVP. No sign-up. Ad-supported.</p>
+          <p className="text-xs text-slate-500 mt-1">Free MVP. No sign-up.{ADS_ENABLED ? " Ad-supported." : ""}</p>
 
           {/* Upload card */}
           <div className="mt-6 bg-white shadow-sm border border-slate-200 rounded-2xl p-4 md:p-6">
             <div className="flex flex-col md:flex-row items-stretch gap-3">
               {/* File surface */}
               <div
-                className="flex-1 w-full h-12 rounded-xl border border-slate-300 bg-slate-50 pl-4 pr-2
-                           flex items-center justify-between cursor-pointer"
+                className={classNames(
+                  "flex-1 w-full h-12 rounded-xl border bg-slate-50 pl-4 pr-2 flex items-center justify-between cursor-pointer",
+                  "focus:outline-none focus-visible:ring-2 focus-visible:ring-blue-600",
+                  dragOver ? "border-blue-600 bg-blue-50" : "border-slate-300"
+                )}
                 onClick={() => inputRef.current?.click()}
-                title="Click to choose a file"
+                onKeyDown={(e) => {
+                  if (e.key === "Enter" || e.key === " ") { e.preventDefault(); inputRef.current?.click(); }
+                }}
+                onDragOver={(e) => { e.preventDefault(); setDragOver(true); }}
+                onDragLeave={() => setDragOver(false)}
+                onDrop={handleDrop}
+                title="Click to choose a file, or drop one here"
                 role="button"
+                tabIndex={0}
                 aria-label="Choose an RFP file to summarize"
               >
                 <span className="text-slate-500 truncate">
-                  {fileName || "Choose an RFP (PDF or DOCX)…"}
+                  {fileName || "Choose or drop an RFP (PDF or DOCX)…"}
                 </span>
                 <span className="text-sm font-semibold text-white bg-blue-600 hover:bg-blue-700 px-3 py-1.5 rounded-lg">
                   Browse
@@ -293,29 +340,42 @@ export default function Home() {
               <button
                 type="button"
                 className="h-12 px-4 rounded-xl border border-slate-200 text-slate-700 hover:bg-slate-100"
-                onClick={() =>
-                  alert("Tip: Start with a smaller RFP to test. We’ll generate a summary, 3 CO questions, and a starter timeline.")
-                }
+                aria-expanded={showHelp}
+                aria-controls="how-it-works"
+                onClick={() => setShowHelp((v) => !v)}
               >
                 How it works
               </button>
             </div>
 
+            {showHelp && (
+              <div id="how-it-works" className="mt-3 rounded-xl border border-slate-200 bg-slate-50 p-3 text-left text-sm text-slate-700">
+                <ol className="list-decimal pl-5 space-y-1">
+                  <li>Choose a PDF or DOCX. The text is read in your browser — the file itself is not uploaded.</li>
+                  <li>The first {MAX_CHARS.toLocaleString("en-US")} characters of text are sent for an AI summary.</li>
+                  <li>You get key fields, a Go/No-Go read, 3 questions for the Contracting Officer, and a starter timeline.</li>
+                </ol>
+                <p className="mt-2 text-xs text-slate-500">Tip: start with a smaller RFP to test.</p>
+              </div>
+            )}
+
             {/* Skeleton / error */}
             {loading && (
               <div className="mt-4">
                 <div className="animate-pulse h-[90px] bg-slate-100 rounded-xl" />
-                <p className="text-blue-600 text-sm mt-2">Processing…</p>
+                <p role="status" className="text-blue-600 text-sm mt-2">Processing…</p>
               </div>
             )}
             {errMsg && !loading && (
-              <div className="mt-3 text-red-600 text-sm whitespace-pre-wrap">{errMsg}</div>
+              <div role="alert" className="mt-3 text-red-600 text-sm whitespace-pre-wrap">{errMsg}</div>
             )}
 
             {/* Inline ad under input */}
-            <div className="mt-4">
-              <AdSlot id="ad-inline" height={96} label="Inline ad (responsive)" />
-            </div>
+            {ADS_ENABLED && (
+              <div className="mt-4">
+                <AdSlot id="ad-inline" height={96} label="Inline ad (responsive)" />
+              </div>
+            )}
 
             {/* Value add tip */}
             <TipCard />
@@ -342,7 +402,7 @@ export default function Home() {
                 )}
                 {result?.note === "ai_fallback" && (
                   <span className="rounded-full bg-amber-100 text-amber-800 text-xs px-2.5 py-1">
-                    AI quota reached — local summary shown
+                    AI summary unavailable — basic summary shown
                   </span>
                 )}
                 {result?.go_no_go && (
@@ -502,9 +562,11 @@ export default function Home() {
               </div>
 
               {/* Bottom ad slot under output */}
-              <div className="mt-6">
-                <AdSlot id="ad-bottom" height={112} label="Bottom banner ad (responsive)" />
-              </div>
+              {ADS_ENABLED && (
+                <div className="mt-6">
+                  <AdSlot id="ad-bottom" height={112} label="Bottom banner ad (responsive)" />
+                </div>
+              )}
             </div>
           )}
         </div>
