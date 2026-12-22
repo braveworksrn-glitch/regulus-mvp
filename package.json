@@ -1,5 +1,5 @@
 {
-  "name": "web",
+  "name": "regulus",
   "version": "0.1.0",
   "private": true,
   "scripts": {
@@ -10,13 +10,11 @@
   },
   "dependencies": {
     "@supabase/supabase-js": "^2.54.0",
-    "mammoth": "^1.10.0",
-    "next": "15.4.6",
+    "mammoth": "^1.13.1",
+    "next": "15.5.31",
     "openai": "^5.12.2",
-    "pdf-parse": "^1.1.1",
-    "pdfjs-dist": "^5.4.54",
-    "react": "19.1.0",
-    "react-dom": "19.1.0"
+    "react": "19.1.10",
+    "react-dom": "19.1.10"
   },
   "devDependencies": {
     "@eslint/eslintrc": "^3",
@@ -25,8 +23,11 @@
     "@types/react": "^19",
     "@types/react-dom": "^19",
     "eslint": "^9",
-    "eslint-config-next": "15.4.6",
+    "eslint-config-next": "15.5.31",
     "tailwindcss": "^4",
     "typescript": "^5"
+  },
+  "engines": {
+    "node": ">=20"
   }
 }

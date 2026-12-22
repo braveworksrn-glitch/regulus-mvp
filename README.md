@@ -1,36 +1,58 @@
-This is a [Next.js](https://nextjs.org) project bootstrapped with [`create-next-app`](https://nextjs.org/docs/app/api-reference/cli/create-next-app).
+# Regulus — RFP Quick Reader
 
-## Getting Started
+Upload a government RFP (PDF or DOCX) and get an at-a-glance summary: key
+fields, a Go/No-Go read, three questions for the Contracting Officer, a draft
+email, a starter timeline and the main risks.
 
-First, run the development server:
+Next.js 15 (App Router) · React 19 · Tailwind 4 · OpenAI · Supabase.
+
+## How it works
+
+1. The file is parsed **in the browser** (pdf.js for PDF, mammoth for DOCX).
+   The file itself is never uploaded.
+2. The first 60,000 characters of extracted text are posted to
+   `/api/summarize`, which asks the model for strict JSON and coerces the
+   reply into a fixed shape.
+3. If no API key is configured, the quota is exhausted, or the model returns
+   invalid JSON, a rule-based local summary is returned instead so the page
+   never dead-ends.
+4. `/api/waitlist` upserts an email into the Supabase `waitlist` table.
+
+## Run locally
 
 ```bash
-npm run dev
-# or
-yarn dev
-# or
-pnpm dev
-# or
-bun dev
+cp .env.example .env.local   # fill in what you have; every value is optional for a first run
+npm install
+npm run dev                  # http://localhost:3000
 ```
 
-Open [http://localhost:3000](http://localhost:3000) with your browser to see the result.
+`npm run build` works without any environment variables.
 
-You can start editing the page by modifying `app/page.tsx`. The page auto-updates as you edit the file.
+## Environment variables
 
-This project uses [`next/font`](https://nextjs.org/docs/app/building-your-application/optimizing/fonts) to automatically optimize and load [Geist](https://vercel.com/font), a new font family for Vercel.
+| Variable | Needed for | Notes |
+|---|---|---|
+| `OPENAI_API_KEY` | AI summaries | Without it the local fallback answers. |
+| `OPENAI_MODEL` | — | Defaults to `gpt-4o-mini`. |
+| `SUPABASE_URL` | Waitlist | Server-side. |
+| `SUPABASE_SERVICE_ROLE_KEY` | Waitlist | Server-side only. Never expose to the client. |
+| `NEXT_PUBLIC_GA_ID` | Analytics | GA4, loaded in production only. |
+| `NEXT_PUBLIC_ADS_ENABLED` | Ad slots | `1` renders the slots; unset hides them. |
 
-## Learn More
+Expected `waitlist` columns: `email` (unique), `source`, `user_agent`, `ip`, `meta` (jsonb).
 
-To learn more about Next.js, take a look at the following resources:
+## Abuse protection
 
-- [Next.js Documentation](https://nextjs.org/docs) - learn about Next.js features and API.
-- [Learn Next.js](https://nextjs.org/learn) - an interactive Next.js tutorial.
+Both API routes reject cross-site browser requests and apply a per-IP rate
+limit (`src/lib/guard.js`): 10 summaries per 10 minutes, 5 waitlist attempts
+per hour. The limiter is in-memory and per serverless instance, so treat it as
+a speed bump, not a quota. Before promoting the tool publicly, back it with a
+shared store or a platform firewall rule, and set a spending limit on the
+OpenAI key.
 
-You can check out [the Next.js GitHub repository](https://github.com/vercel/next.js) - your feedback and contributions are welcome!
+## Checks
 
-## Deploy on Vercel
-
-The easiest way to deploy your Next.js app is to use the [Vercel Platform](https://vercel.com/new?utm_medium=default-template&filter=next.js&utm_source=create-next-app&utm_campaign=create-next-app-readme) from the creators of Next.js.
-
-Check out our [Next.js deployment documentation](https://nextjs.org/docs/app/building-your-application/deploying) for more details.
+```bash
+npm run lint
+npm run build
+```
